@@ -1,0 +1,5 @@
+# Local python venv (BLE tooling experiments)
+.venv/
+
+# Bench CSV captures
+*.csv

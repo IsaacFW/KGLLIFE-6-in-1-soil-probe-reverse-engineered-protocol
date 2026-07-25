@@ -1,0 +1,270 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- deps: none (Web Bluetooth API only). Standalone bench tool for the "Soil_Monitoring"
+     6-in-1 BLE probe. Protocol reverse-engineered from btsnoop captures:
+       service 0xFFF0, write char 0xFFF1, notify char 0xFFF2
+       poll:  68 79 00 08 01 <seq> <crc16-hi> <crc16-lo> 0d 0a
+       reply: 68 79 00 18 81 <seq> <8 x uint16 BE fields> <crc16> 0d 0a
+       CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), big-endian, over all bytes before it. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soil probe bench</title>
+<style>
+  :root { --bg:#101418; --panel:#1a2129; --line:#2a3441; --fg:#d7e0ea; --dim:#7d8b9a;
+          --ok:#4cc38a; --warn:#e5a50a; --err:#e0574f; --acc:#5aa9e6; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg);
+         font:14px/1.45 ui-monospace,'JetBrains Mono',Consolas,monospace; }
+  h1 { font-size:16px; margin:0 0 12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+  button { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+           border-radius:6px; padding:6px 14px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  button:disabled { opacity:.4; cursor:default; }
+  button.primary { background:var(--acc); color:#08131d; border-color:var(--acc); font-weight:600; }
+  button.active { background:var(--ok); color:#08131d; border-color:var(--ok); }
+  input[type=number], input[type=text] { background:var(--panel); color:var(--fg);
+    border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; width:90px; }
+  #status { padding:2px 10px; border-radius:99px; border:1px solid var(--line); color:var(--dim); }
+  #status.on { color:var(--ok); border-color:var(--ok); }
+  #banner { display:none; background:#3a2a10; border:1px solid var(--warn); color:#f2d59b;
+            padding:10px 12px; border-radius:8px; margin-bottom:12px; white-space:pre-wrap; }
+  table { border-collapse:collapse; width:100%; margin-bottom:12px; }
+  th, td { border:1px solid var(--line); padding:5px 10px; text-align:right; }
+  th { background:var(--panel); color:var(--dim); font-weight:600; }
+  td:first-child, th:first-child, td.l { text-align:left; }
+  td.chg { background:#14324a; }
+  .guess { color:var(--dim); }
+  #log { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+         padding:8px; height:260px; overflow-y:auto; white-space:pre; font-size:12px; }
+  #log .bad { color:var(--err); }
+  #log .tag { color:var(--warn); }
+  .lbl { color:var(--dim); }
+  #stats { color:var(--dim); margin:8px 0; }
+</style>
+</head>
+<body>
+<h1>Soil_Monitoring probe — bench console</h1>
+<div id="banner"></div>
+
+<div class="row">
+  <button id="connect" class="primary">Connect</button>
+  <label class="lbl"><input type="checkbox" id="showAll"> show all devices</label>
+  <button id="disconnect" disabled>Disconnect</button>
+  <span id="status">disconnected</span>
+  <span class="lbl">|</span>
+  <button id="pollOnce" disabled>Poll once</button>
+  <button id="autoPoll" disabled>Auto-poll</button>
+  <span class="lbl">every</span>
+  <input id="interval" type="number" value="1500" min="200" step="100"> <span class="lbl">ms</span>
+</div>
+
+<div class="row">
+  <span class="lbl">State label:</span>
+  <button class="state" data-s="air">air</button>
+  <button class="state" data-s="hand">hand</button>
+  <button class="state" data-s="water">water</button>
+  <button class="state" data-s="dry soil">dry soil</button>
+  <button class="state" data-s="wet soil">wet soil</button>
+  <input id="customState" type="text" placeholder="custom…" style="width:120px">
+  <span class="lbl">|</span>
+  <button id="csv" disabled>Export CSV</button>
+</div>
+
+<table id="fields">
+  <thead><tr><th>field</th><th>bytes</th><th>raw u16</th><th>value</th><th>min</th><th>max</th><th class="l">working guess</th></tr></thead>
+  <tbody></tbody>
+</table>
+
+<div id="stats">0 samples · 0 CRC errors</div>
+<div id="log"></div>
+
+<script>
+"use strict";
+const SVC = 0xfff0, WR = 0xfff1, NTF = 0xfff2;
+// Confirmed against SoilX app screenshots (air state matched exactly):
+//   f1=Humidity%×10, f2=Temp°C×10, f4=Conductivity µS/cm, f7=Illuminance lux.
+// f0 pH (low confidence), f5 raw moisture (only drops in saturated soil), f3/f6 unused.
+const GUESSES = ["pH (raw, ~×? needs cal)", "HUMIDITY % = f/10", "TEMP °C = f/10",
+                 "unused (always 0)", "CONDUCTIVITY µS/cm ≈ f", "moisture (raw, high≈dry)",
+                 "unused (always 0)", "ILLUMINANCE lux ≈ f"];
+// Human-readable conversion of each raw field; null = show raw only.
+const CONVERT = [null, (v) => (v / 10).toFixed(1) + " %", (v) => (v / 10).toFixed(1) + " °C",
+                 null, (v) => v + " µS/cm", null, null, (v) => v + " lux"];
+const $ = (id) => document.getElementById(id);
+
+let device = null, wrChar = null, seq = 0, timer = null;
+let samples = [], crcErrs = 0, label = "air", prevFields = null;
+let rxBuf = new Uint8Array(0);
+const mins = Array(8).fill(Infinity), maxs = Array(8).fill(-Infinity);
+
+function crc16(bytes) {
+  let c = 0xFFFF;
+  for (const b of bytes) {
+    c ^= b << 8;
+    for (let i = 0; i < 8; i++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF;
+  }
+  return c;
+}
+function pollFrame() {
+  seq = (seq % 255) + 1;                       // 1..255, matches the vendor app
+  const d = [0x68, 0x79, 0x00, 0x08, 0x01, seq];
+  const c = crc16(d);
+  return new Uint8Array([...d, c >> 8, c & 0xFF, 0x0d, 0x0a]);
+}
+const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+
+// --- frame reassembly: scan buffer for 6879 magic, use length byte, CRC-check ---
+function onNotify(ev) {
+  const v = new Uint8Array(ev.target.value.buffer, ev.target.value.byteOffset, ev.target.value.byteLength);
+  const merged = new Uint8Array(rxBuf.length + v.length);
+  merged.set(rxBuf); merged.set(v, rxBuf.length);
+  rxBuf = merged;
+  for (;;) {
+    let i = 0;
+    while (i + 1 < rxBuf.length && !(rxBuf[i] === 0x68 && rxBuf[i + 1] === 0x79)) i++;
+    if (i > 0) rxBuf = rxBuf.slice(i);
+    if (rxBuf.length < 4) return;
+    const flen = ((rxBuf[2] << 8) | rxBuf[3]) + 2;   // length field excludes CRLF
+    if (flen < 8 || flen > 64) { rxBuf = rxBuf.slice(2); continue; } // garbage; resync
+    if (rxBuf.length < flen) return;                 // wait for the rest
+    handleFrame(rxBuf.slice(0, flen));
+    rxBuf = rxBuf.slice(flen);
+  }
+}
+function handleFrame(f) {
+  const body = f.slice(0, f.length - 4);             // strip crc16 + crlf
+  const got = (f[f.length - 4] << 8) | f[f.length - 3];
+  const ok = crc16(body) === got;
+  if (!ok) { crcErrs++; logLine(`CRC BAD  ${hex(f)}`, "bad"); updateStats(); return; }
+  if (f[4] !== 0x81 || body.length < 22) { logLine(`type 0x${f[4].toString(16)} ${hex(f)}`); return; }
+  const fields = [];
+  for (let i = 0; i < 8; i++) fields.push((body[6 + i * 2] << 8) | body[7 + i * 2]);
+  const s = { t: new Date(), seq: f[5], label, fields, hex: hex(f) };
+  samples.push(s);
+  render(s);
+}
+
+function render(s) {
+  const tb = $("fields").tBodies[0];
+  s.fields.forEach((val, i) => {
+    mins[i] = Math.min(mins[i], val); maxs[i] = Math.max(maxs[i], val);
+    const r = tb.rows[i];
+    const changed = prevFields && prevFields[i] !== val;
+    r.cells[2].textContent = val;
+    r.cells[2].className = changed ? "chg" : "";
+    r.cells[3].textContent = CONVERT[i] ? CONVERT[i](val) : "—";
+    r.cells[4].textContent = mins[i];
+    r.cells[5].textContent = maxs[i];
+  });
+  prevFields = s.fields;
+  logLine(`#${String(s.seq).padStart(3)} [${s.label}] ` + s.fields.map((v) => String(v).padStart(5)).join(" "));
+  updateStats();
+}
+function updateStats() { $("stats").textContent = `${samples.length} samples · ${crcErrs} CRC errors · label: ${label}`; }
+function logLine(txt, cls) {
+  const el = $("log");
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = `${new Date().toLocaleTimeString()} ${txt}`;
+  el.prepend(d);
+  while (el.childElementCount > 400) el.lastChild.remove();
+}
+
+async function connect() {
+  // Linux Chrome's chooser can miss filtered adverts; "show all" lists everything in
+  // range and you pick Soil_Monitoring by eye.
+  device = await navigator.bluetooth.requestDevice($("showAll").checked
+    ? { acceptAllDevices: true, optionalServices: [SVC] }
+    : {
+      filters: [{ name: "Soil_Monitoring" }, { namePrefix: "Soil" }, { services: [SVC] }],
+      optionalServices: [SVC],
+    });
+  device.addEventListener("gattserverdisconnected", () => {
+    stopAuto();
+    $("status").textContent = "disconnected"; $("status").className = "";
+    $("disconnect").disabled = $("pollOnce").disabled = $("autoPoll").disabled = true;
+    $("connect").disabled = false;
+    logLine("disconnected", "bad");
+  });
+  const gatt = await device.gatt.connect();
+  const svc = await gatt.getPrimaryService(SVC);
+  wrChar = await svc.getCharacteristic(WR);
+  const ntf = await svc.getCharacteristic(NTF);
+  await ntf.startNotifications();
+  ntf.addEventListener("characteristicvaluechanged", onNotify);
+  $("status").textContent = `connected: ${device.name}`; $("status").className = "on";
+  $("connect").disabled = true;
+  $("disconnect").disabled = $("pollOnce").disabled = $("autoPoll").disabled = $("csv").disabled = false;
+  logLine(`connected to ${device.name}, notifications on`);
+}
+async function poll() {
+  if (!wrChar) return;
+  const f = pollFrame();
+  try { await wrChar.writeValueWithResponse(f); }
+  catch (e) { logLine("write failed: " + e.message, "bad"); stopAuto(); }
+}
+function stopAuto() { clearInterval(timer); timer = null; $("autoPoll").classList.remove("active"); }
+
+$("connect").onclick = () => connect().catch((e) => logLine("connect failed: " + e.message, "bad"));
+$("disconnect").onclick = () => device?.gatt.disconnect();
+$("pollOnce").onclick = poll;
+$("autoPoll").onclick = () => {
+  if (timer) { stopAuto(); return; }
+  poll();
+  timer = setInterval(poll, Math.max(200, +$("interval").value || 1500));
+  $("autoPoll").classList.add("active");
+};
+document.querySelectorAll("button.state").forEach((b) => {
+  b.onclick = () => {
+    label = b.dataset.s;
+    document.querySelectorAll("button.state").forEach((x) => x.classList.toggle("active", x === b));
+    logLine(`— state label set: ${label} —`, "tag");
+    updateStats();
+  };
+});
+$("customState").onchange = () => {
+  if (!$("customState").value.trim()) return;
+  label = $("customState").value.trim();
+  document.querySelectorAll("button.state").forEach((x) => x.classList.remove("active"));
+  logLine(`— state label set: ${label} —`, "tag");
+  updateStats();
+};
+$("csv").onclick = () => {
+  const head = "iso_time,label,seq,f0,f1,f2,f3,f4,f5,f6,f7,hex\n";
+  const rows = samples.map((s) =>
+    [s.t.toISOString(), JSON.stringify(s.label), s.seq, ...s.fields, JSON.stringify(s.hex)].join(","));
+  const blob = new Blob([head + rows.join("\n") + "\n"], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "soilprobe-capture.csv";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+// build the fields table
+{
+  const tb = $("fields").tBodies[0];
+  for (let i = 0; i < 8; i++) {
+    const r = tb.insertRow();
+    r.insertCell().textContent = "f" + i;
+    r.insertCell().textContent = `${6 + i * 2}–${7 + i * 2}`;
+    for (let c = 0; c < 4; c++) r.insertCell().textContent = "—";
+    const g = r.insertCell(); g.textContent = GUESSES[i]; g.className = "guess l";
+  }
+  tb.querySelectorAll("td:nth-child(2)").forEach((td) => td.classList.add("l"));
+}
+
+if (!navigator.bluetooth) {
+  const b = $("banner");
+  b.style.display = "block";
+  b.textContent = "navigator.bluetooth is missing — launch Chromium with:\n" +
+    "chromium --enable-experimental-web-platform-features http://localhost:8093\n" +
+    "(Linux Chromium gates Web Bluetooth behind that flag.)";
+  $("connect").disabled = true;
+}
+</script>
+</body>
+</html>
