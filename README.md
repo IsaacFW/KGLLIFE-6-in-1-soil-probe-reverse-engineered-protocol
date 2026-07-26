@@ -45,6 +45,13 @@ named only to identify the compatible hardware and app.
 
 ## License
 
-[MIT](LICENSE).
+Copyright (C) 2026 Isaac Williams.
+
+This program is free software: you can redistribute it and/or modify it under the terms of
+the GNU Affero General Public License as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version. See [AGPL-3.0](LICENSE).
+
+`index.html` is a network-served bench console. Under AGPL section 13, anyone who deploys a
+modified copy for others to use must offer those users the corresponding source.
 
 This work in part or full by an LLM under the supervision of Isaac Williams.
