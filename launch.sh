@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # deps: chromium, python3 (http.server), index.html
 # Bench launcher: serves the probe console on :8093 and opens a dedicated Chromium
 # profile with Web Bluetooth enabled. --remote-debugging-port lets tooling attach
